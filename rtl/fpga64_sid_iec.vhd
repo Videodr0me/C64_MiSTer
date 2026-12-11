@@ -562,6 +562,7 @@ port map (
 	mode6567R8 => ntscMode,
 	mode6572 => '0',
 	variant => vic_variant,
+	charRomBank => not (vicAddr(14) or (exrom and not game)),
 
 	turbo_en => turbo_en,
 	turbo_state => turbo_state,

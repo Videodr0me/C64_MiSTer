@@ -47,6 +47,7 @@ entity video_vicii_656x is
 		turbo_state: out std_logic;
 
 		variant : in std_logic_vector(1 downto 0); -- 00 - NMOS, 01 - HMOS, 10 - old HMOS
+		charRomBank : in std_logic := '1'; -- Character ROM is mapped in this VIC bank
 		reset : in std_logic;
 		cs : in std_logic;
 		we : in std_logic;
@@ -101,10 +102,11 @@ architecture rtl of video_vicii_656x is
 	signal vicCycle : vicCycles := cycleRefresh1;
 	signal sprite : unsigned(2 downto 0) := "000";
 	signal shiftChars : boolean;
-	signal shiftLoadEna : boolean;
+	signal stageChars : boolean;
 	signal idle: std_logic := '1';
-	signal rasterIrqDone : std_logic; -- Only one interrupt each rasterLine
+	signal rasterMatch, rasterMatchPrev : std_logic;
 	signal rasterEnable: std_logic;
+	signal wasLine48 : boolean;
 
 -- BA signal
 	signal badLine : boolean; -- true if we have a badline condition
@@ -136,11 +138,14 @@ architecture rtl of video_vicii_656x is
 
 	-- mode
 	signal BMM: std_logic; -- Bitmap mode
-	signal BMMDelay: std_logic;
+	signal bitmapPixel : std_logic; -- Bitmap mode of the dot in currentPixels
+	signal BMMDelay: std_logic; -- Bitmap mode of the dot in the color decoder
 	signal ECM: std_logic; -- Extended color mode
 	signal ECMDelay: std_logic;
+	signal fetchBMM, fetchECM : std_logic;
 	signal MCM: std_logic; -- Multi color mode
-	signal MCMDelay: std_logic;
+	signal MCMDelay: std_logic; -- Previous shifter mode
+	signal colorMCM : std_logic := '0'; -- Multicolor select for the color decoder
 	signal DEN: std_logic; -- DMA enable
 	signal RSEL: std_logic; -- Visible rows selection (24/25)
 	signal CSEL: std_logic; -- Visible columns selection (38/40)
@@ -167,6 +172,7 @@ architecture rtl of video_vicii_656x is
 	signal vBlanking : std_logic;
 	signal hBlanking : std_logic;
 	signal xscroll: unsigned(2 downto 0);
+	signal cellScroll : unsigned(2 downto 0);
 	signal yscroll: unsigned(2 downto 0);
 	signal rasterCmp : unsigned(8 downto 0);
 
@@ -435,19 +441,50 @@ vicStateMachine: process(clk)
 -- -----------------------------------------------------------------------
 -- Address generator
 -- -----------------------------------------------------------------------
+	process(clk)
+	begin
+		if rising_edge(clk) then
+			if phi = '0' and enaData = '1' then
+				fetchBMM <= BMM;
+				fetchECM <= ECM;
+			end if;
+		end if;
+	end process;
+
 	process(phi, vicCycle, sprite, shiftChars, idle,
 			VM, CB, ECM, BMM, nextChar, colCounter, rowCounter, MPtr, MCnt,
-			MDMA_next, refreshCounter, mode6567R8)
+			MDMA_next, refreshCounter, mode6567R8, fetchBMM, fetchECM, variant, charRomBank)
+		variable bitmapAddr, textAddr, newAddr, otherAddr : unsigned(13 downto 0);
+		variable maskECM : std_logic;
 	begin
 		--
 		-- Default case ($3FFF fetches)
 		vicAddrLoc <= (others => '1');
+		maskECM := ECM;
+		if shiftChars and variant /= "00" then
+			maskECM := fetchECM;
+		end if;
 		if (idle = '0')
 		and shiftChars then
+			bitmapAddr := CB(13) & colCounter & rowCounter;
+			textAddr   := CB & nextChar(7 downto 0) & rowCounter;
 			if BMM = '1' then
-				vicAddrLoc <= CB(13) & colCounter & rowCounter;
+				newAddr   := bitmapAddr;
+				otherAddr := textAddr;
 			else
-				vicAddrLoc <= CB & nextChar(7 downto 0) & rowCounter;
+				newAddr   := textAddr;
+				otherAddr := bitmapAddr;
+			end if;
+			if BMM = fetchBMM then
+				vicAddrLoc <= newAddr;
+			elsif variant /= "00" then
+				vicAddrLoc <= otherAddr;
+			elsif charRomBank = '1' and newAddr(13 downto 12) = "01" and
+			      otherAddr(13 downto 12) /= "01" then
+				-- On a RAM-to-character-ROM split, NMOS keeps the old mode's low byte.
+				vicAddrLoc <= newAddr(13 downto 8) & otherAddr(7 downto 0);
+			else
+				vicAddrLoc <= bitmapAddr;
 			end if;
 		end if;
 
@@ -474,7 +511,7 @@ vicStateMachine: process(clk)
 			end if;
 		when others =>
 			-- 6567R8 idle slots read $3FFF, including in extended color mode.
-			if ECM = '1' and not (mode6567R8 = '1' and
+			if maskECM = '1' and not (mode6567R8 = '1' and
 			   (vicCycle = cycleIdle2 or vicCycle = cycleCalcSprites)) then
 				vicAddrLoc(10 downto 9) <= "00";
 			end if;
@@ -564,12 +601,13 @@ vicStateMachine: process(clk)
 -- -----------------------------------------------------------------------
 	process(clk)
 	begin
-		-- Enable screen and character display.
-		-- This is only possible in line 48 on the VIC-II.
-		-- On other lines any DEN changes are ignored.
 		if rising_edge(clk) then
-			if (rasterY = 48) and (DEN = '1') then
-				rasterEnable <= '1';
+			-- Sample DEN before the badline decision; include the final write on line 48.
+			if enaPixel = '1' and rasterX(2 downto 0) = "101" then
+				wasLine48 <= rasterY = 48;
+				if (rasterY = 48 or wasLine48) and DEN = '1' then
+					rasterEnable <= '1';
+				end if;
 			end if;
 			if (rasterY = 248) then
 				rasterEnable <= '0';
@@ -703,22 +741,10 @@ vicStateMachine: process(clk)
 	end process;
 
 -- -----------------------------------------------------------------------
--- Generate ShiftChars and ShiftLoadEna flags
+-- Generate ShiftChars and StageChars flags
 -- -----------------------------------------------------------------------
-	process(rasterX, rasterXDelay)
-	begin
-		shiftChars <= false;
-		if rasterX(9 downto 3) > "0000001"
-		and rasterX(9 downto 3) <= "0101001" then
-			shiftChars <= true;
-		end if;
-		shiftLoadEna <= false;
-		if rasterXDelay(9 downto 3) > "0000001"
-		and rasterXDelay(9 downto 3) <= "0101010" then
-			shiftLoadEna <= true;
-		end if;
-
-	end process;
+	shiftChars <= rasterX(9 downto 3)      >= 2 and rasterX(9 downto 3)      < 42;
+	stageChars <= rasterXDelay(9 downto 3) >= 2 and rasterXDelay(9 downto 3) < 42;
 
 -- -----------------------------------------------------------------------
 -- RowCounter and ColCounter
@@ -820,21 +846,15 @@ rasterCounters: process(clk, rasterX, rasterXDelay)
 -- -----------------------------------------------------------------------
 -- Raster IRQ
 -- -----------------------------------------------------------------------
+	rasterMatch <= '1' when rasterY = rasterCmp else '0';
 	process(clk)
 	begin
 		if rising_edge(clk) then
-			if phi = '1'
-			and enaData = '1'
-			and baSync = '0'
-			and ((lastLineFlag and cycleLastDelay) or (not lastLineFlag and cycleLast)) then
-				rasterIrqDone <= '0';
-			end if;
+			rasterMatchPrev <= rasterMatch;
 			if resetRasterIrq = '1' then
 				IRST <= '0';
 			end if;
-			if (rasterIrqDone = '0')
-			and (rasterY = rasterCmp) then
-				rasterIrqDone <= '1';
+			if rasterMatch = '1' and rasterMatchPrev = '0' then
 				IRST <= '1';
 			end if;
 		end if;
@@ -936,15 +956,15 @@ calcBorders: process(clk)
 				if (rasterX = 339 + 3 and CSEL = '0') or (rasterX = 348 + 3 and CSEL = '1')  then
 					MainBorder <= '1';
 				end if;
-				-- 2. If the Y coordinate reaches the bottom comparison value in cycle 63, the
-				-- vertical border flip flop is set. FIX: compare during the whole line, but set at cycle 63
-				-- 3. If the Y coordinate reaches the top comparison value in cycle 63 and the
-				-- DEN bit in register $d011 is set, the vertical border flip flop is
-				-- reset. FIX: compare during the whole line and act immediately
+				-- 2. Latch when the Y coordinate matches the bottom comparison value.
+				--    Set the vertical border flip flop at the left edge or cycleLast.
 				if (rasterY = 247 and RSEL = '0') or (rasterY = 251 and RSEL = '1') then
 					setTBBorder <= true;
 				end if;
-				if ((rasterY = 55 and RSEL = '0') or (rasterY = 51 and RSEL = '1')) and DEN = '1' then
+				-- 3. At dot phase 7, reset the vertical border flip flop if DEN is set
+				--    and the Y coordinate matches the top comparison value.
+				if rasterX(2 downto 0) = "111" and DEN = '1' and
+				   ((rasterY = 55 and RSEL = '0') or (rasterY = 51 and RSEL = '1')) then
 					newTBBorder := '0';
 				end if;
 				if cycleLast then
@@ -982,7 +1002,11 @@ calcBorders: process(clk)
 -- Pixel generator for Text/Bitmap screen
 -- -----------------------------------------------------------------------
 calcBitmap: process(clk)
-	variable multiColor : std_logic;
+	variable pairBits  : unsigned(1 downto 0);
+	variable dotBMM    : std_logic;
+	variable mcCapable : std_logic;
+	variable loadCell  : boolean;
+	variable startMC   : boolean;
 	begin
 		if rising_edge(clk) then
 			if enaPixel = '1' then
@@ -990,31 +1014,62 @@ calcBitmap: process(clk)
 				-- Toggle flipflop for multicolor 2-bits shift.
 				shifting_ff <= not shifting_ff;
 
-				--
-				-- Multicolor mode is active with MCM, but for character
-				-- mode it depends on bit3 of color ram too.
-				multiColor := MCM and (BMM or ECM or shiftingChar(11));
+				loadCell := cellScroll = rasterXDelay(2 downto 0);
+				startMC  := MCM = '1' and MCMDelay = '0';
+				if startMC then
+					shifting_ff <= '1';
+				end if;
 
-				-- store the waiting values to be ready at the start of the delayed cell matrix,
-				-- otherwise they'll be overwritten too soon
+				-- Align bitmap mode with the pixel data used by the color decoder.
+				-- NMOS applies BMM changes earlier than HMOS.
+				dotBMM := BMM;
+				if variant = "00" and we_r = '1' and addr_r = "010001" then
+					case rasterX(2 downto 0) is
+					when "010"  => dotBMM := BMM or di_r(5);
+					-- Clearing BMM preserves bitmap colors for one extra dot clock if ECM=0.
+					when "011"  => dotBMM := di_r(5) or (BMM and not ECM);
+					when "100"  => dotBMM := di_r(5);
+					when others => null;
+					end case;
+				elsif variant /= "00" then
+					case rasterX(2 downto 0) is
+					when "101"  => dotBMM := fetchBMM;
+					when "110"  => dotBMM := fetchBMM or BMM;
+					when others => null;
+					end case;
+				end if;
+
+				-- Latch scroll with each displayed cell. In the border the shifter
+				-- loads zero bits at the last scroll phase and keeps the cell colors.
 				if rasterXDelay(2 downto 0) = "111" then
-					waitingChar_r <= waitingChar;
-					waitingPixels_r <= waitingPixels;
+					waitingPixels_r <= (others => '0');
+					if stageChars and TBBorder = '0' then
+						waitingChar_r <= waitingChar;
+						waitingPixels_r <= waitingPixels;
+						cellScroll <= xscroll;
+					end if;
 				end if;
 				
 				--
-				-- Reload shift register when xscroll=rasterX
-				-- otherwise shift pixels
-				if shiftLoadEna and xscroll = rasterXDelay(2 downto 0) then
+				-- Reload when the delayed X phase matches cellScroll, otherwise shift pixels.
+				if loadCell then
 					shifting_ff <= '0';
 					shiftingChar <= waitingChar_r;
 					shiftingPixels <= waitingPixels_r;
-					currentPixels <= waitingPixels_r(7 downto 6);
+					pairBits  := waitingPixels_r(7 downto 6);
+					mcCapable := dotBMM or waitingChar_r(11);
 				else
 					shiftingPixels <= shiftingPixels(6 downto 0) & '0';
-					if multiColor = '0' or shifting_ff = '1' then
-						currentPixels <= shiftingPixels(6 downto 5);
-					end if;
+					pairBits  := shiftingPixels(6 downto 5);
+					mcCapable := dotBMM or shiftingChar(11);
+				end if;
+
+				-- Encode highres foreground pixels as "10" if bitmap mode or color RAM
+				-- bit 3 is set, otherwise "11", to preserve colors during MCM changes.
+				if MCM = '0' or mcCapable = '0' then
+					currentPixels <= pairBits(1) & (pairBits(1) and not mcCapable);
+				elsif loadCell or (shifting_ff = '1' and not startMC) then
+					currentPixels <= pairBits;
 				end if;
 
 				--
@@ -1023,9 +1078,28 @@ calcBitmap: process(clk)
 
 				currentPixels_d <= currentPixels;
 				shiftingChar_d <= shiftingChar;
+				bitmapPixel <= dotBMM;
+				BMMDelay <= bitmapPixel;
 				MCMDelay <= MCM;
-				ECMDelay <= ECM;
-				BMMDelay <= BMM;
+
+				-- $D016 MCM writes affect color decoding before multicolor pixel generation.
+				if myWr_a = '1' and addr_r = "010110" then
+					colorMCM <= di_r(4);
+				end if;
+				if rasterX(2 downto 0) = "111" then
+					colorMCM <= MCM;
+				end if;
+
+				-- ECMDelay asserts at dot phase 3 and clears at phase 5 on NMOS.
+				-- HMOS uses phases 7 and 0, respectively (rasterX(2 downto 0)).
+				if variant = "00" and myWr_a = '1' and addr_r = "010001" then
+					ECMDelay <= ECM or di_r(6);
+				elsif variant /= "00" and rasterX(2 downto 0) = "111" then
+					ECMDelay <= ECMDelay or ECM;
+				elsif (variant = "00" and rasterX(2 downto 0) = "101") or
+				      (variant /= "00" and rasterX(2 downto 0) = "000") then
+					ECMDelay <= ECM;
+				end if;
 			end if;
 
 			--
@@ -1302,9 +1376,8 @@ calcBitmap: process(clk)
 				end if;
 			end loop;
 
-			-- Multicolor mode is active with MCM, but for character
-			-- mode it depends on bit3 of color ram too.
-			multiColor := MCMDelay and (BMMDelay or ECMDelay or shiftingChar_d(11));
+			-- The pixel generator handles color RAM bit 3 for multicolor characters.
+			multiColor := colorMCM;
 
 			--
 			-- Calculate color of next pixel
@@ -1324,7 +1397,7 @@ calcBitmap: process(clk)
 					when others => null;
 					end case;
 				end if;
-			elsif (MCMDelay = '0') and (BMMDelay = '0') and (ECMDelay = '1') then
+			elsif (colorMCM = '0') and (BMMDelay = '0') and (ECMDelay = '1') then
 				-- extended-color character mode
 				-- multiple background colors but only 64 characters
 				if currentPixels_d(1) = '1' then
@@ -1337,14 +1410,14 @@ calcBitmap: process(clk)
 					when others	=> null;
 					end case;
 				end if;
-			elsif emulateGraphics and (MCMDelay = '0') and (BMMDelay = '1') and (ECMDelay = '0') then
+			elsif emulateGraphics and (colorMCM = '0') and (BMMDelay = '1') and (ECMDelay = '0') then
 				-- highres bitmap mode
 				if currentPixels_d(1) = '1' then
 					pixelColor := shiftingChar_d(7 downto 4);
 				else
 					pixelColor := shiftingChar_d(3 downto 0);
 				end if;
-			elsif emulateGraphics and (MCMDelay = '1') and (BMMDelay = '1') and (ECMDelay = '0') then
+			elsif emulateGraphics and (colorMCM = '1') and (BMMDelay = '1') and (ECMDelay = '0') then
 				-- Multi-color bitmap mode
 				case currentPixels_d is
 				when "01" => pixelColor := shiftingChar_d(7 downto 4);
@@ -1641,6 +1714,7 @@ writeRegisters: process(clk)
 						RES <= di_r(5);
 						MCM <= di_r(4);
 						CSEL <= di_r(3);
+						xscroll <= di_r(2 downto 0);
 					when "010111" => MYE <= di_r;
 					when "011000" =>
 						VM <= di_r(7 downto 4);
@@ -1674,7 +1748,6 @@ writeRegisters: process(clk)
 					when "001101" => MY(6) <= di_r;
 					when "001110" => MX(7)(7 downto 0) <= di_r;
 					when "001111" => MY(7) <= di_r;
-					when "010110" => xscroll <= di_r(2 downto 0);
 					when "010000" =>
 						MX(0)(8) <= di_r(0);
 						MX(1)(8) <= di_r(1);
