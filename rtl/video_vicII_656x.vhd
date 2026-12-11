@@ -1082,8 +1082,16 @@ calcBitmap: process(clk)
 				BMMDelay <= bitmapPixel;
 				MCMDelay <= MCM;
 
-				-- $D016 MCM writes affect color decoding before multicolor pixel generation.
+				-- A D016 write selects the color table before it changes pair sampling.
+				-- NMOS retains the multicolor text table for one more dot when MCM clears.
 				if myWr_a = '1' and addr_r = "010110" then
+					if variant = "00" and BMM = '0' and ECM = '0' then
+						colorMCM <= MCM or di_r(4);
+					else
+						colorMCM <= di_r(4);
+					end if;
+				end if;
+				if variant = "00" and myWr_b = '1' and addr_r = "010110" then
 					colorMCM <= di_r(4);
 				end if;
 				if rasterX(2 downto 0) = "111" then
