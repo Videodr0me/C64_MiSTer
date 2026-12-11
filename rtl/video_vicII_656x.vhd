@@ -453,7 +453,8 @@ vicStateMachine: process(clk)
 
 	process(phi, vicCycle, sprite, shiftChars, idle,
 			VM, CB, ECM, BMM, nextChar, colCounter, rowCounter, MPtr, MCnt,
-			MDMA_next, refreshCounter, mode6567R8, fetchBMM, fetchECM, variant, charRomBank)
+			MDMA_next, refreshCounter, mode6567R8, fetchBMM, fetchECM, variant, charRomBank,
+			badLine, yscroll)
 		variable bitmapAddr, textAddr, newAddr, otherAddr : unsigned(13 downto 0);
 		variable maskECM : std_logic;
 	begin
@@ -485,6 +486,13 @@ vicStateMachine: process(clk)
 				vicAddrLoc <= newAddr(13 downto 8) & otherAddr(7 downto 0);
 			else
 				vicAddrLoc <= bitmapAddr;
+			end if;
+		elsif idle = '1' and shiftChars and badLine and yscroll /= 0 then
+			-- A late badline changes the final idle graphics fetch before display starts.
+			if variant = "00" then
+				vicAddrLoc <= to_unsigned(16#38FF#, 14);
+			else
+				vicAddrLoc <= to_unsigned(16#3807#, 14);
 			end if;
 		end if;
 
