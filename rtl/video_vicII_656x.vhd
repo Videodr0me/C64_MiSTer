@@ -91,7 +91,7 @@ architecture rtl of video_vicii_656x is
 	type MCntDef is array(0 to 7) of unsigned(5 downto 0);
 	type MPixelsDef is array(0 to 7) of unsigned(23 downto 0);
 	type MCurrentPixelDef is array(0 to 7) of unsigned(1 downto 0);
-	type charStoreDef is array(38 downto 0) of unsigned(11 downto 0);
+	type charStoreDef is array(0 to 39) of unsigned(11 downto 0);
 	type spriteColorsDef is array(7 downto 0) of unsigned(3 downto 0);
 	type pixelColorStoreDef is array(7 downto 0) of unsigned(3 downto 0);
 
@@ -226,6 +226,7 @@ architecture rtl of video_vicii_656x is
 
 -- Character generation
 	signal charStore: charStoreDef;
+	signal vmli : unsigned(5 downto 0) := (others => '0'); -- Video matrix line index
 	signal nextChar : unsigned(11 downto 0);
 	-- Char/Pixels pair waiting to be shifted
 	signal waitingChar : unsigned(11 downto 0);
@@ -548,12 +549,12 @@ vicStateMachine: process(clk)
 			and shiftChars
 			and phi = '1' then
 				if baChars = '0' then
-					nextChar(7 downto 0) <= di;
-					nextChar(11 downto 8) <= diColor;
+					-- The following g-access uses the newly fetched character.
+					charStore(to_integer(vmli)) <= diColor & di;
+					nextChar <= diColor & di;
 				else
-					nextChar <= charStore(38);
+					nextChar <= charStore(to_integer(vmli));
 				end if;
-				charStore <= charStore(37 downto 0) & nextChar;
 			end if;
 		end if;
 	end process;
@@ -768,6 +769,7 @@ vicStateMachine: process(clk)
 				if shiftChars
 				and idle = '0' then
 					colCounter <= colCounter + 1;
+					vmli <= vmli + 1;
 				end if;
 
 				case vicCycle is
@@ -776,6 +778,7 @@ vicStateMachine: process(clk)
 					-- (VCBASE->VC) and VMLI is cleared. If there is a Bad Line Condition in
 					-- this phase, RC is also reset to zero.
 					colCounter <= colRestart;
+					vmli <= (others => '0');
 					if badline then
 						rowCounter <= (others => '0');
 					end if;
