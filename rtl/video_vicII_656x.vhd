@@ -256,6 +256,7 @@ architecture rtl of video_vicii_656x is
 	signal MYE_ff : unsigned(7 downto 0); -- Sprite Y expansion flipflop
 	signal MYE_ff_next : unsigned(7 downto 0); -- Sprite Y expansion flipflop combinatorial
 	signal MC_ff : unsigned(7 downto 0); -- controls sprite shift-register in multicolor
+	signal MFetching   : MFlags; -- s-accesses aligned with the sprite X comparison
 	signal MShift_stop : MFlags; -- Stop sprite shifting flag
 	signal MCurrentPixel_r : MCurrentPixelDef;
 	signal MCurrentPixel : MCurrentPixelDef;
@@ -1276,14 +1277,18 @@ calcBitmap: process(clk)
 -- Sprite pixel Shift register
 -- -----------------------------------------------------------------------
 	process(clk)
-	variable MShift : MFlags; -- Sprite is shifting
+	variable MShift  : MFlags; -- Sprite is shifting
+	variable sAccess : MFlags;
 	begin
 
 		if rising_edge(clk) then
 			if enaPixel = '1' then
 				for i in 0 to 7 loop
-					-- Enable sprites on the correct X position
-					if MActive(i) and rasterXDelay = MX(i) then
+					-- An X match cannot start a sprite while its three data bytes are fetched.
+					sAccess(i) := sprite = i and ((vicCycle = cycleSpriteA and phi = '1') or
+					                             vicCycle = cycleSpriteB);
+					MFetching(i) <= sAccess(i);
+					if MActive(i) and not MFetching(i) and rasterXDelay = MX(i) then
 						MShift(i) := true;
 					end if;
 					-- Stop shifting in the third s cycle
@@ -1309,7 +1314,7 @@ calcBitmap: process(clk)
 								end if;
 							end if;
 							-- Don't shift in the s cycles (sprite0move.prg, demusinterruptus.prg)
-							if not (sprite = i and ((vicCycle = cycleSpriteA and phi = '1') or vicCycle = cycleSpriteB)) then
+							if not sAccess(i) then
 								MPixels(i) <= MPixels(i)(22 downto 0) & '0';
 							end if;
 						end if;
