@@ -1250,8 +1250,10 @@ calcBitmap: process(clk)
 				MYE_ff <= MYE_ff_Next;
 				MCnt <= MCnt_Next;
 			end if;
+			-- The first sprite X comparison in this phase still sees the old display flags.
 			if phi = '1'
-			and enaPixel = '1' then
+			and enaPixel = '1'
+			and rasterX(2 downto 0) /= "000" then
 				MActive <= MActive_Next;
 			end if;
 
