@@ -526,6 +526,8 @@ begin
 		if phi0_cpu = '1' then
 			if cpuWe = '1' and cs_vic = '1' then
 				vicBus <= cpuDo;
+			elsif cs_vic = '1' then
+				vicBus <= vicData;
 			else
 				vicBus <= x"FF";
 			end if;
