@@ -131,10 +131,8 @@ architecture rtl of video_vicii_656x is
 	signal MYE : unsigned(7 downto 0); -- Sprite Y expansion
 	signal MPRIO : unsigned(7 downto 0); -- Sprite priority
 
-	signal MC : unsigned(7 downto 0); -- sprite multi color
-	signal MCDelay : unsigned(7 downto 0); -- sprite multi color
-	signal MCColorDelay : unsigned(7 downto 0);
-	signal MCColor : unsigned(7 downto 0); -- sprite multi color switch for color decoding
+	signal MC : unsigned(7 downto 0); -- Sprite multicolor enable
+	signal MCDelay : unsigned(7 downto 0); -- Previous dot's sprite mode
 
 	-- mode
 	signal BMM: std_logic; -- Bitmap mode
@@ -1284,6 +1282,7 @@ calcBitmap: process(clk)
 	variable MShift  : MFlags; -- Sprite is shifting
 	variable sAccess : MFlags;
 	variable spriteX : unsigned(rasterXDelay'range);
+	variable repeatPixel : std_logic;
 	begin
 
 		if rising_edge(clk) then
@@ -1308,14 +1307,26 @@ calcBitmap: process(clk)
 					end if;
 				end loop;
 
-				-- Shift one pixel of the sprite from the shift register.
+				MCDelay <= MC;
 				for i in 0 to 7 loop
 					if MShift(i) then
 						MXE_ff(i) <= (not MXE_ff(i)) and MXE(i);
+						repeatPixel := MC_ff(i);
+						if MC(i) /= MCDelay(i) then
+							-- NMOS holds the last hires dot on entry to multicolor.
+							-- HMOS changes the phase on the second dot of an expanded pair.
+							if variant = "00" then
+								repeatPixel := MC(i);
+							elsif MXE_ff(i) = '1' then
+								repeatPixel := (not MC_ff(i)) and MC(i);
+							end if;
+						end if;
+						MC_ff(i) <= repeatPixel;
 						if MXE_ff(i) = '0' then
-							MC_ff(i) <= (not MC_ff(i)) and MC(i);
-							if MC_ff(i) = '0' then
-								MCurrentPixel_r(i) <= MPixels(i)(23 downto 22);
+							MC_ff(i) <= (not repeatPixel) and MC(i);
+							if repeatPixel = '0' then
+								-- Keep the decoded color selector while repeating a dot.
+								MCurrentPixel_r(i) <= MPixels(i)(23) & (MPixels(i)(22) and MC(i));
 								if MPixels(i) = 0 then
 									MShift(i) := false;
 								end if;
@@ -1331,18 +1342,6 @@ calcBitmap: process(clk)
 						MCurrentPixel_r(i) <= "00";
 					end if;
 					MCurrentPixel(i) <= MCurrentPixel_r(i);
-				end loop;
-
-				-- Changing the MC register directly affects the MC flip-flop
-				-- Also looks like the value used for color decoding is delayed to
-				-- what's used for the shift register (ss-hires-mc.prg)
-				for i in 0 to 7 loop
-					MC(i) <= MCDelay(i);
-					MCColorDelay(i) <= MC(i);
-					MCColor(i) <= MCColorDelay(i);
-					if MCDelay(i) /= MC(i) then
-						MC_ff(i) <= MCDelay(i);
-					end if;
 				end loop;
 			end if;
 
@@ -1385,18 +1384,9 @@ calcBitmap: process(clk)
 			muxColor := "00";
 			muxSprite := (others => '-');
 			for i in 7 downto 0 loop
-				if MCColor(i) = '1' then
-					if MCurrentPixel(i) /= "00" then
-						if (MPRIO(i) = '0') or (pixelBgFlag = '0') then
-							muxColor := MCurrentPixel(i);
-						else
-							muxColor := "00";
-						end if;
-						muxSprite := to_unsigned(i, 3);
-					end if;
-				elsif MCurrentPixel(i)(1) = '1' then
-					if (MPRIO(i) = '0') or (pixelBgFlag = '0') then
-						muxColor := "10";
+				if MCurrentPixel(i) /= "00" then
+					if MPRIO(i) = '0' or pixelBgFlag = '0' then
+						muxColor := MCurrentPixel(i);
 					else
 						muxColor := "00";
 					end if;
@@ -1529,11 +1519,7 @@ spriteSpriteCollision: process(clk)
 
 			if enaPixel = '1' then
 				for i in 0 to 7 loop
-					if MC(i) = '0' then
-						collision(i) <= MCurrentPixel(i)(1);
-					else
-						collision(i) <= MCurrentPixel(i)(1) or MCurrentPixel(i)(0);
-					end if;
+					collision(i) <= MCurrentPixel(i)(1) or MCurrentPixel(i)(0);
 				end loop;
 				if  (collision /= "00000000")
 				and (collision /= "00000001")
@@ -1574,8 +1560,7 @@ spriteBackgroundCollision: process(clk)
 
 			if enaPixel = '1' then
 				for i in 0 to 7 loop
-					if ((MC(i) = '0' and MCurrentPixel(i)(1) = '1') or
-					    (MC(i) = '1' and MCurrentPixel(i) /= "00"))
+					if MCurrentPixel(i) /= "00"
 					and pixelBgFlag = '1'
 					and (TBBorder = '0') then
 						M2DDelay(i) <= '1';
@@ -1649,7 +1634,7 @@ writeRegisters: process(clk)
 				EMBC <= '0';
 				ERST <= '0';
 				MPRIO <= (others => '0');
-				MCDelay <= (others => '0');
+				MC <= (others => '0');
 				MXE <= (others => '0');
 				EC <= (others => '0');
 				B0C <= (others => '0');
@@ -1722,6 +1707,8 @@ writeRegisters: process(clk)
 						resetIMMC <= di_r(2);
 						resetIMBC <= di_r(1);
 						resetRasterIrq <= di_r(0);
+					when "011100" =>
+						if variant /= "00" then MC <= di_r; end if;
 					when "011101" => MXE <= di_r;
 					when others => null;
 					end case;
@@ -1753,8 +1740,7 @@ writeRegisters: process(clk)
 						EMBC <= di_r(1);
 						ERST <= di_r(0);
 					when "011100" =>
-						-- MC <= di_r;
-						MCDelay <= di_r; -- !!! Krestage 3 hack
+						if variant = "00" then MC <= di_r; end if;
 					when others => null;
 					end case;
 				elsif (myWr_c = '1') then
