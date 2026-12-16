@@ -258,7 +258,6 @@ architecture rtl of video_vicii_656x is
 	signal MYE_ff_next : unsigned(7 downto 0); -- Sprite Y expansion flipflop combinatorial
 	signal MC_ff : unsigned(7 downto 0); -- controls sprite shift-register in multicolor
 	signal MFetching   : MFlags; -- s-accesses aligned with the sprite X comparison
-	signal MShift_stop : MFlags; -- Stop sprite shifting flag
 	signal MCurrentPixel_r : MCurrentPixelDef;
 	signal MCurrentPixel : MCurrentPixelDef;
 
@@ -1304,11 +1303,7 @@ calcBitmap: process(clk)
 						MShift(i) := true;
 					end if;
 					-- Stop shifting in the third s cycle
-					MShift_stop(i) <= false;
 					if sprite = i and phi = '1' and vicCycle = cycleSpriteB then
-						MShift_stop(i) <= true;
-					end if;
-					if MShift_stop(i) then
 						MShift(i) := false;
 					end if;
 				end loop;
