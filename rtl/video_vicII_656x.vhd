@@ -1752,7 +1752,6 @@ writeRegisters: process(clk)
 						EMMC <= di_r(2);
 						EMBC <= di_r(1);
 						ERST <= di_r(0);
-					when "011011" => MPRIO <= di_r;
 					when "011100" =>
 						-- MC <= di_r;
 						MCDelay <= di_r; -- !!! Krestage 3 hack
@@ -1760,6 +1759,7 @@ writeRegisters: process(clk)
 					end case;
 				elsif (myWr_c = '1') then
 					case addr_r is
+					when "011011" => MPRIO <= di_r;
 					when "000000" => MX(0)(7 downto 0) <= di_r;
 					when "000001" => MY(0) <= di_r;
 					when "000010" => MX(1)(7 downto 0) <= di_r;
