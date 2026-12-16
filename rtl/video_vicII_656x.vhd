@@ -1284,16 +1284,23 @@ calcBitmap: process(clk)
 	process(clk)
 	variable MShift  : MFlags; -- Sprite is shifting
 	variable sAccess : MFlags;
+	variable spriteX : unsigned(rasterXDelay'range);
 	begin
 
 		if rising_edge(clk) then
 			if enaPixel = '1' then
+				-- The 6567R8 repeats sprite X positions 384-391 on its 520-dot line.
+				spriteX := rasterXDelay;
+				if mode6567R8 = '1' and rasterXDelay >= 392 then
+					spriteX := rasterXDelay - 8;
+				end if;
+
 				for i in 0 to 7 loop
 					-- An X match cannot start a sprite while its three data bytes are fetched.
 					sAccess(i) := sprite = i and ((vicCycle = cycleSpriteA and phi = '1') or
 					                             vicCycle = cycleSpriteB);
 					MFetching(i) <= sAccess(i);
-					if MActive(i) and not MFetching(i) and rasterXDelay = MX(i) then
+					if MActive(i) and not MFetching(i) and spriteX = MX(i) then
 						MShift(i) := true;
 					end if;
 					-- Stop shifting in the third s cycle
